@@ -4,6 +4,8 @@ import { useMemo, useState } from "react";
 
 type EvidenceItem = { id:string; title:string; detail:string; checked:boolean; category:"법정 참고"|"사내 기준"|"정산 근거" };
 type Expense = { id:string; category:string; merchant:string; amount:number; proof:string; checked:boolean; note:string };
+type GeocodeResult = { lat:string; lon:string; display_name:string };
+type RouteResult = { code:string; routes:Array<{ distance:number; duration:number }> };
 
 const sampleEvidence: EvidenceItem[] = [
   { id:"order", title:"출장명령서·사전 품의", detail:"출장 목적, 기간, 방문지 포함", checked:true, category:"사내 기준" },
@@ -26,6 +28,23 @@ const sampleExpenses: Expense[] = [
 
 const won = new Intl.NumberFormat("ko-KR");
 
+async function geocodePlace(query:string):Promise<GeocodeResult>{
+  const normalized=query.trim();
+  const cacheKey=`tripproof:geocode:${normalized.toLocaleLowerCase("ko-KR")}`;
+  try{
+    const cached=localStorage.getItem(cacheKey);
+    if(cached) return JSON.parse(cached) as GeocodeResult;
+  }catch{}
+
+  const params=new URLSearchParams({q:`${normalized}, 대한민국`,format:"jsonv2",limit:"1",countrycodes:"kr","accept-language":"ko"});
+  const response=await fetch(`https://nominatim.openstreetmap.org/search?${params.toString()}`);
+  if(!response.ok) throw new Error("장소 검색 서비스에 연결할 수 없습니다.");
+  const results=await response.json() as GeocodeResult[];
+  if(!results.length) throw new Error(`'${normalized}' 장소를 찾지 못했습니다. 도로명 주소를 함께 입력해 주세요.`);
+  try{ localStorage.setItem(cacheKey,JSON.stringify(results[0])); }catch{}
+  return results[0];
+}
+
 export default function Home() {
   const [departure,setDeparture]=useState("서울역");
   const [arrival,setArrival]=useState("대전역");
@@ -35,7 +54,10 @@ export default function Home() {
   const [fuelPrice,setFuelPrice]=useState(1867.02);
   const [efficiency,setEfficiency]=useState(10);
   const [vehicle,setVehicle]=useState("현대 쏘나타 가솔린");
-  const [routeMessage,setRouteMessage]=useState("네이버 지도 데모 경로 적용 · 편도 추천 경로");
+  const [routeMessage,setRouteMessage]=useState("장소명이나 도로명 주소를 입력하고 경로 찾기를 눌러 주세요.");
+  const [routeDuration,setRouteDuration]=useState(0);
+  const [resolvedRoute,setResolvedRoute]=useState<{start:string;end:string}|null>(null);
+  const [isSearching,setIsSearching]=useState(false);
   const [evidence,setEvidence]=useState(sampleEvidence);
   const [expenses,setExpenses]=useState(sampleExpenses);
   const [copied,setCopied]=useState(false);
@@ -57,14 +79,27 @@ export default function Home() {
     ...missingEvidence.map(item=>`- ${item.title}`), ...missingReceipts.map(item=>`- ${item.category}: ${item.note}`),
   ].join("\n"),[departure,arrival,legs,distance,efficiency,fuelPrice,fuelCost,total,issueCount,missingEvidence,missingReceipts]);
 
-  function findRoute(){
-    const start=departure.replace(/\s/g,""); const end=arrival.replace(/\s/g,"");
-    if((start.includes("서울역")&&end.includes("대전역"))||(start.includes("대전역")&&end.includes("서울역"))){
-      setDistance(163); setToll(8200); setRouteMessage("네이버 지도 데모 경로 적용 · 편도 163km · 통행료 8,200원"); return;
-    }
-    setRouteMessage("인증키 없는 모드입니다. 네이버 지도 조회 후 거리와 통행료를 직접 입력해 주세요.");
+  async function findRoute(){
+    if(!departure.trim()||!arrival.trim()){ setRouteMessage("출발지와 도착지를 모두 입력해 주세요."); return; }
+    setIsSearching(true); setRouteMessage("장소 좌표를 찾고 자동차 경로를 계산하고 있습니다…"); setResolvedRoute(null);
+    try{
+      const start=await geocodePlace(departure);
+      await new Promise(resolve=>window.setTimeout(resolve,1100));
+      const end=await geocodePlace(arrival);
+      const coordinates=`${start.lon},${start.lat};${end.lon},${end.lat}`;
+      const response=await fetch(`https://router.project-osrm.org/route/v1/driving/${coordinates}?overview=false&steps=false`);
+      if(!response.ok) throw new Error("자동차 경로 계산에 실패했습니다.");
+      const result=await response.json() as RouteResult;
+      if(result.code!=="Ok"||!result.routes.length) throw new Error("두 장소 사이의 자동차 경로를 찾지 못했습니다.");
+      const km=Math.round(result.routes[0].distance/100)/10;
+      const minutes=Math.round(result.routes[0].duration/60);
+      setDistance(km); setRouteDuration(minutes); setToll(0);
+      setResolvedRoute({start:start.display_name,end:end.display_name});
+      setRouteMessage(`자동 검색 완료 · 편도 ${won.format(km)}km · 약 ${Math.floor(minutes/60)}시간 ${minutes%60}분`);
+    }catch(error){ setRouteMessage(error instanceof Error?error.message:"경로를 찾지 못했습니다. 주소를 확인해 주세요."); }
+    finally{ setIsSearching(false); }
   }
-  function resetSample(){ setDeparture("서울역");setArrival("대전역");setDistance(163);setToll(8200);setLegs(2);setFuelPrice(1867.02);setEfficiency(10);setVehicle("현대 쏘나타 가솔린");setEvidence(sampleEvidence);setExpenses(sampleExpenses);setRouteMessage("가상 출장비 서류를 불러왔습니다 · 네이버 지도 데모 경로 적용"); }
+  function resetSample(){ setDeparture("서울역");setArrival("대전역");setDistance(163);setToll(8200);setLegs(2);setFuelPrice(1867.02);setEfficiency(10);setVehicle("현대 쏘나타 가솔린");setEvidence(sampleEvidence);setExpenses(sampleExpenses);setRouteDuration(0);setResolvedRoute(null);setRouteMessage("가상 서류의 저장된 거리입니다. 경로 찾기를 누르면 현재 경로로 다시 계산합니다."); }
   function toggleEvidence(id:string){ setEvidence(items=>items.map(item=>item.id===id?{...item,checked:!item.checked}:item)); }
   function toggleExpense(id:string){ setExpenses(items=>items.map(item=>item.id===id?{...item,checked:!item.checked}:item)); }
   async function copyReport(){ await navigator.clipboard.writeText(report);setCopied(true);window.setTimeout(()=>setCopied(false),1600); }
@@ -75,7 +110,7 @@ export default function Home() {
       <nav aria-label="페이지 메뉴">
         <a className="active" href="#dashboard"><span>01</span>검토 대시보드</a><a href="#calculator"><span>02</span>거리·유류비 계산</a><a href="#evidence"><span>03</span>증빙 자료</a><a href="#expenses"><span>04</span>비용 내역</a><a href="#results"><span>05</span>검토 결과</a>
       </nav>
-      <div className="sidebar-foot"><span className="online-dot"/>API KEY 없이 사용 가능<small>외부 데이터는 직접 입력·캡처 방식</small></div>
+      <div className="sidebar-foot"><span className="online-dot"/>API KEY 없이 사용 가능<small>장소 검색·자동차 거리 자동 계산</small></div>
     </aside>
 
     <section className="workspace" id="top">
@@ -86,15 +121,15 @@ export default function Home() {
         <div className="summary-grid"><article className="metric-card"><span className="metric-icon mint">₩</span><div><small>예상 정산액</small><strong>{won.format(total)}원</strong><p>유류비·통행료 자동 반영</p></div></article><article className="metric-card"><span className="metric-icon amber">!</span><div><small>확인 필요</small><strong>{issueCount}건</strong><p>누락 증빙 및 내부 요건</p></div></article><article className="metric-card"><span className="metric-icon blue">%</span><div><small>증빙 준비율</small><strong>{completion}%</strong><div className="progress"><i style={{width:`${completion}%`}}/></div></div></article></div>
       </section>
 
-      <section id="calculator" className="section-block calculator-block"><div className="section-heading"><div><span>NO-KEY CALCULATOR</span><h2>거리·유류비 계산</h2></div><p>검색 가능한 데모 경로 + 직접 입력 대체 방식</p></div>
-        <div className="route-card"><div className="route-search"><label>출발지<input list="places" value={departure} onChange={e=>setDeparture(e.target.value)} placeholder="주소 또는 장소 입력"/></label><button className="swap" onClick={()=>{setDeparture(arrival);setArrival(departure)}} aria-label="출발지 도착지 바꾸기">⇄</button><label>도착지<input list="places" value={arrival} onChange={e=>setArrival(e.target.value)} placeholder="주소 또는 장소 입력"/></label><button className="route-button" onClick={findRoute}>경로 찾기</button><datalist id="places"><option value="서울역"/><option value="대전역"/><option value="광화문"/><option value="정부세종청사"/><option value="부산역"/></datalist></div><div className="route-status"><span>●</span>{routeMessage}<a href="https://map.naver.com/p/directions" target="_blank" rel="noreferrer">네이버 지도에서 확인 ↗</a></div></div>
+      <section id="calculator" className="section-block calculator-block"><div className="section-heading"><div><span>NO-KEY CALCULATOR</span><h2>거리·유류비 계산</h2></div><p>전국 장소·도로명 주소 검색 · 인증키 불필요</p></div>
+        <div className="route-card"><div className="route-search"><label>출발지<input list="places" value={departure} onChange={e=>setDeparture(e.target.value)} onKeyDown={e=>{if(e.key==="Enter") void findRoute()}} placeholder="예: 서울시청 또는 도로명 주소"/></label><button className="swap" onClick={()=>{setDeparture(arrival);setArrival(departure);setResolvedRoute(null)}} aria-label="출발지 도착지 바꾸기">⇄</button><label>도착지<input list="places" value={arrival} onChange={e=>setArrival(e.target.value)} onKeyDown={e=>{if(e.key==="Enter") void findRoute()}} placeholder="예: 정부세종청사"/></label><button className="route-button" onClick={()=>void findRoute()} disabled={isSearching}>{isSearching?"검색 중…":"경로 찾기"}</button><datalist id="places"><option value="서울역"/><option value="대전역"/><option value="광화문"/><option value="정부세종청사"/><option value="부산역"/></datalist></div><div className="route-status"><span>●</span>{routeMessage}<a href="https://map.naver.com/p/directions" target="_blank" rel="noreferrer">증빙용 네이버 지도 확인 ↗</a></div>{resolvedRoute&&<div className="resolved-route"><p><b>출발</b>{resolvedRoute.start}</p><p><b>도착</b>{resolvedRoute.end}</p></div>}<div className="route-attribution"><span>검색: © OpenStreetMap contributors · 경로: Project OSRM</span><span>버튼 검색만 지원하며 공개 서비스 정책상 초당 1회 이하의 소규모 사용을 전제로 합니다.</span><a href="https://operations.osmfoundation.org/policies/nominatim/" target="_blank" rel="noreferrer">이용 정책 ↗</a></div></div>
         <div className="calculator-grid"><div className="input-panel"><h3>운행 조건</h3><div className="field-grid">
           <label>편도 거리 (km)<input type="number" min="0" value={distance} onChange={e=>setDistance(Number(e.target.value))}/></label><label>운행 회차<select value={legs} onChange={e=>setLegs(Number(e.target.value))}><option value={1}>편도 1회</option><option value={2}>왕복 2회</option><option value={3}>3회</option><option value={4}>4회</option></select></label><label>편도 통행료 (원)<input type="number" min="0" value={toll} onChange={e=>setToll(Number(e.target.value))}/></label><label>유가 기준일<input type="date" value="2026-08-01" readOnly/></label><label>휘발유 가격 (원/L)<input type="number" step="0.01" min="0" value={fuelPrice} onChange={e=>setFuelPrice(Number(e.target.value))}/></label><label>차종 연비 (km/L)<input type="number" step="0.1" min="0.1" value={efficiency} onChange={e=>setEfficiency(Number(e.target.value))}/></label>
         </div><label className="wide-field">차량 모델<input value={vehicle} onChange={e=>setVehicle(e.target.value)}/></label></div>
         <div className="result-card"><p>예상 유류비</p><strong>{won.format(fuelCost)}<small>원</small></strong><div className="formula">{won.format(distance*legs)}km ÷ {efficiency}km/L × {won.format(fuelPrice)}원/L</div><dl><div><dt>총 운행거리</dt><dd>{won.format(distance*legs)} km</dd></div><div><dt>예상 사용량</dt><dd>{((distance*legs)/Math.max(efficiency,.1)).toFixed(1)} L</dd></div><div><dt>통행료 합계</dt><dd>{won.format(tollCost)}원</dd></div></dl></div></div>
         <div className="source-grid">
           <article><span className="source-logo oil">O</span><div><small>유가 출처</small><h3>오피넷 전국 평균</h3><p>보통휘발유 {won.format(fuelPrice)}원/L · 2026.08.01</p><a href="https://www.opinet.co.kr/user/dopttot/doptTotSelect.do" target="_blank" rel="noreferrer">공식 페이지 열기 ↗</a></div><em>API 인증키 필요</em></article>
-          <article><span className="source-logo map">N</span><div><small>거리 출처</small><h3>네이버 지도 추천 경로</h3><p>{departure} → {arrival} · 편도 {distance}km</p><a href="https://map.naver.com/p/directions" target="_blank" rel="noreferrer">거리 화면 캡처 ↗</a></div><em>직접 확인</em></article>
+          <article><span className="source-logo map">M</span><div><small>자동 검색 거리</small><h3>OpenStreetMap · OSRM</h3><p>{departure} → {arrival} · 편도 {distance}km{routeDuration?` · ${routeDuration}분`:""}</p><a href="https://map.naver.com/p/directions" target="_blank" rel="noreferrer">네이버 지도 증빙 확인 ↗</a></div><em>인증키 불필요</em></article>
           <article><span className="source-logo car">A</span><div><small>연비 출처</small><h3>{vehicle}</h3><p>적용 연비 {efficiency}km/L</p><a href={`https://search.naver.com/search.naver?query=${encodeURIComponent(`${vehicle} 공인연비`)}`} target="_blank" rel="noreferrer">포털에서 연비 확인 ↗</a></div><em>수치 편집 가능</em></article>
         </div>
       </section>
